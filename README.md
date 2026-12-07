@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"log"
 
-	idrx "wabot-waxum/extra/idrx-sdk"
+	idrx "github.com/fiandev/idrx-sdk"
 )
 
 func main() {
