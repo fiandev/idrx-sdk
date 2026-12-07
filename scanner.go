@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -107,11 +108,12 @@ func (s *Scanner) Start(ctx context.Context) {
 }
 
 // ScanOnce scans all configured chains once for new incoming IDRX transfers.
+// If a chain has comma-separated RPC URLs, they are tried in order as fallbacks.
 func (s *Scanner) ScanOnce(ctx context.Context) error {
-	var firstErr error
-	for chainID, rpcURL := range s.cfg.RPCURLs {
-		rpcURL = strings.TrimSpace(rpcURL)
-		if rpcURL == "" {
+	var errs []error
+	for chainID, rawURLs := range s.cfg.RPCURLs {
+		urls := splitRPCURLs(rawURLs)
+		if len(urls) == 0 {
 			continue
 		}
 		info, ok := SupportedChains[chainID]
@@ -119,23 +121,47 @@ func (s *Scanner) ScanOnce(ctx context.Context) error {
 			continue
 		}
 
-		var err error
 		if chainID == ChainSolana {
 			if strings.TrimSpace(s.cfg.SolanaDepositAddress) == "" {
 				continue
 			}
-			err = s.scanSolanaChain(ctx, info, rpcURL)
 		} else {
 			if strings.TrimSpace(s.cfg.DepositAddress) == "" {
 				continue
 			}
-			err = s.scanEVMChain(ctx, info, rpcURL)
 		}
-		if err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("chain %s (%s): %w", info.Name, chainID, err)
+
+		var chainErrs []error
+		succeeded := false
+		for _, rpcURL := range urls {
+			var err error
+			if chainID == ChainSolana {
+				err = s.scanSolanaChain(ctx, info, rpcURL)
+			} else {
+				err = s.scanEVMChain(ctx, info, rpcURL)
+			}
+			if err == nil {
+				succeeded = true
+				break
+			}
+			chainErrs = append(chainErrs, err)
+		}
+		if !succeeded && len(chainErrs) > 0 {
+			errs = append(errs, fmt.Errorf("chain %s (%s): %w", info.Name, chainID, errors.Join(chainErrs...)))
 		}
 	}
-	return firstErr
+	return errors.Join(errs...)
+}
+
+func splitRPCURLs(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if u := strings.TrimSpace(p); u != "" {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 type rpcRequest struct {
@@ -171,6 +197,8 @@ func (s *Scanner) callRPC(ctx context.Context, rpcURL, method string, params any
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", DefaultUserAgent)
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {

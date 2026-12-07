@@ -79,3 +79,41 @@ func TestScanner_EVMTransfer_Decimals0And2(t *testing.T) {
 		t.Fatalf("expected txHash 0xabc123, got %s", events[0].TxHash)
 	}
 }
+
+func TestScanner_RPCFallbackAndUserAgent(t *testing.T) {
+	var seenUA string
+	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"API key disabled"}`, http.StatusUnauthorized)
+	}))
+	defer badServer.Close()
+
+	goodServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUA = r.Header.Get("User-Agent")
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "eth_blockNumber":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": "0x20"})
+		case "eth_getLogs":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []evmLog{}})
+		}
+	}))
+	defer goodServer.Close()
+
+	scanner, err := NewScanner(ScannerConfig{
+		DepositAddress: "0x2222222222222222222222222222222222222222",
+		RPCURLs: map[string]string{
+			ChainPolygon: badServer.URL + "," + goodServer.URL,
+		},
+		OnTransfer: func(_ context.Context, _ TransferEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	if err := scanner.ScanOnce(context.Background()); err != nil {
+		t.Fatalf("expected fallback RPC to succeed, got: %v", err)
+	}
+	if seenUA != DefaultUserAgent {
+		t.Fatalf("expected User-Agent %q, got %q", DefaultUserAgent, seenUA)
+	}
+}
